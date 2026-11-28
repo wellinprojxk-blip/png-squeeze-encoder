@@ -3,12 +3,16 @@
 // PNG it can with: colour-type reduction (palette / grey / grey+alpha / RGB / RGBA
 // plus tRNS colour-key), per-row filter choice (fixed, min-sum, fewest-pairs and
 // brute-force by real deflate cost), and node:zlib level 9 for the final stream.
+// v2 adds a self-written optimal-parsing DEFLATE encoder (./deflate.ts) as a
+// third final candidate: the smallest of zlib-9, zlib-9-filtered, and the
+// optimal-parsing stream wins, per image.
 // Every answer is decoded again and compared pixel-for-pixel before it is written;
 // on any failure it falls back to Paeth RGBA + zlib 9, then to a stored copy.
 // Deterministic: fixed candidate lists, fixed iteration counts, no clock, no random.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync, constants } from 'node:zlib';
+import { deflateRaw, zlibWrap } from './deflate.ts';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -544,13 +548,23 @@ function screen(rgba: Uint8Array, width: number, height: number): { form: Form; 
   return best!;
 }
 
-/** Encode one image: screen at level 6, final encode of the winner at level 9. */
+/** Encode one image: screen at level 6, final encode of the winner at level 9
+ *  and with the self-written optimal-parsing deflate; the smallest wins.
+ *  The optimal parser runs with a deep hash chain (128, the main quality lever
+ *  in the diagnosis) and 2 cost-model iterations, inside the 60 s wall. */
 function encode(rgba: Uint8Array, width: number, height: number): Uint8Array {
   const { form, data } = screen(rgba, width, height);
   const a = deflateSync(data, FINAL);
   const b = deflateSync(data, FINAL_FILTERED);
-  const idat = a.length <= b.length ? a : b;
-  return pngOfForm(width, height, form, new Uint8Array(idat.buffer, idat.byteOffset, idat.length));
+  let idat: Uint8Array = a.length <= b.length ? a : b;
+  try {
+    const mine = zlibWrap(deflateRaw(data, { iterations: 2, maxChain: 128, niceLength: 64, maxLenScan: 64 }), data);
+    if (mine.length < idat.length) idat = mine;
+  } catch {
+    // The optimal-parsing encoder failed: keep the zlib stream.
+  }
+  if (idat instanceof Buffer) idat = new Uint8Array(idat.buffer, idat.byteOffset, idat.length);
+  return pngOfForm(width, height, form, idat);
 }
 
 /** Paeth RGBA + zlib 9 fallback, and the stored-copy fallback. */
