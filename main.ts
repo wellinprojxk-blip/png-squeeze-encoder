@@ -550,15 +550,17 @@ function screen(rgba: Uint8Array, width: number, height: number): { form: Form; 
 
 /** Encode one image: screen at level 6, final encode of the winner at level 9
  *  and with the self-written optimal-parsing deflate; the smallest wins.
- *  The optimal parser runs with a deep hash chain (128, the main quality lever
- *  in the diagnosis) and 2 cost-model iterations, inside the 60 s wall. */
+ *  The optimal parser runs with a deep hash chain (256, the main quality lever
+ *  in the diagnosis), niceLength 128, and 2 cost-model iterations, inside the
+ *  60 s wall. The deflate re-parses every block with that block's own Huffman
+ *  table and splits on a sixteenth grid (v3). */
 function encode(rgba: Uint8Array, width: number, height: number): Uint8Array {
   const { form, data } = screen(rgba, width, height);
   const a = deflateSync(data, FINAL);
   const b = deflateSync(data, FINAL_FILTERED);
   let idat: Uint8Array = a.length <= b.length ? a : b;
   try {
-    const mine = zlibWrap(deflateRaw(data, { iterations: 2, maxChain: 128, niceLength: 64, maxLenScan: 64 }), data);
+    const mine = zlibWrap(deflateRaw(data, { iterations: 2, maxChain: 256, niceLength: 128, maxLenScan: 64 }), data);
     if (mine.length < idat.length) idat = mine;
   } catch {
     // The optimal-parsing encoder failed: keep the zlib stream.

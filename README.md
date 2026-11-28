@@ -16,11 +16,12 @@ into the smallest PNG, 27 November 2026" bounty, $100 in USDC.
   and brute force by real deflate cost (zlib level 4 with a 32 KiB dictionary
   context) — the winner is screened at zlib level 6, then re-encoded at level 9.
 - **Optimal-parsing DEFLATE** (`deflate.ts`, written from RFC 1951): LZ77 with
-  hash chains (deep chain, 128) and lazy matching, shortest-path optimal
+  hash chains (deep chain, 256) and lazy matching, shortest-path optimal
   parsing under an iteratively refined Huffman cost model, length-limited
   Huffman codes (heap Huffman + zlib-style length repair), dynamic/fixed
-  block choice, and greedy block splitting. The smallest of zlib-9,
-  zlib-9-filtered, and the optimal-parsing stream wins per image.
+  block choice, greedy block splitting on a sixteenth grid, and a per-block
+  re-parse with that block's own Huffman table (two rounds). The smallest of
+  zlib-9, zlib-9-filtered, and the optimal-parsing stream wins per image.
 - **Fail-safe**: every answer is decoded again and compared pixel-for-pixel
   before it is written; on any failure it falls back to Paeth RGBA + zlib 9,
   then to a stored copy, so no instance is ever left unanswered.

@@ -448,10 +448,14 @@ function lazyParseFromMatches(d: Uint8Array, lens: Uint16Array, dists: Uint16Arr
  * match length up to the cached longest match (scanning at most `maxLenScan`
  * lengths, plus the full longest match as one extra candidate so flat runs
  * stay cheap). Deterministic: fixed scan bounds, ties keep the first best.
+ * `lo`/`hi` restrict the parse to the byte range [lo, hi) — used to re-parse
+ * a single DEFLATE block with that block's own Huffman table (the match cache
+ * is global, so a match may still reference bytes before `lo`).
  */
 function optimalParseFromMatches(
   d: Uint8Array, lens: Uint16Array, dists: Uint16Array,
   litLen: Uint8Array, distLen: Uint8Array, maxLenScan: number,
+  lo = 0, hi = d.length,
 ): Token[] {
   const n = d.length;
   const SCALE = 16;
@@ -470,11 +474,11 @@ function optimalParseFromMatches(
   for (let b = 0; b < 256; b++) litCost[b] = litLen[b] * SCALE;
   const cost = new Int32Array(n + 1);
   cost.fill(INF);
-  cost[0] = 0;
+  cost[lo] = 0;
   const prevPos = new Int32Array(n + 1);
   const prevLen = new Int16Array(n + 1);
   const prevDist = new Int32Array(n + 1);
-  for (let i = 0; i < n; i++) {
+  for (let i = lo; i < hi; i++) {
     const ci = cost[i];
     if (ci >= INF) continue;
     const lc = ci + litCost[d[i]];
@@ -486,7 +490,7 @@ function optimalParseFromMatches(
     const longest = lens[i];
     if (longest >= MIN_MATCH) {
       const dc = distCost[dists[i]];
-      const scan = Math.min(longest, maxLenScan);
+      const scan = Math.min(longest, maxLenScan, hi - i);
       for (let L = MIN_MATCH; L <= scan; L++) {
         const c = ci + lenCost[L] + dc;
         if (c < cost[i + L]) {
@@ -496,7 +500,7 @@ function optimalParseFromMatches(
           prevDist[i + L] = dists[i];
         }
       }
-      if (longest > scan) {
+      if (longest > scan && longest <= hi - i) {
         const L = longest;
         const c = ci + lenCost[L] + dc;
         if (c < cost[i + L]) {
@@ -509,8 +513,8 @@ function optimalParseFromMatches(
     }
   }
   const tokens: Token[] = [];
-  let i = n;
-  while (i > 0) {
+  let i = hi;
+  while (i > lo) {
     const p = prevPos[i];
     const L = prevLen[i];
     if (L === 0) tokens.push({ lit: d[p], len: 0, dist: 0 });
@@ -738,24 +742,28 @@ function emitBlock(w: BitWriter, tokens: Token[], isLast: boolean): void {
 
 // ------------------------------------------------------------ block splitting
 /**
- * Greedy recursive block splitting: try the quarter points of a segment, take
- * the split that saves the most bits if it saves more than 128, and recurse.
- * Bounded: minimum segment 2048 tokens, depth at most 4, so at most 16 blocks.
+ * Greedy recursive block splitting: try the sixteenth points of a segment,
+ * take the split that saves the most bits if it saves more than 0, and
+ * recurse. Bounded: minimum segment 512 tokens, depth at most 6, so at most
+ * 64 blocks. (v3: the split evaluation only counts the table-adaptation
+ * benefit, but the per-block re-parse adds more, so the accept threshold is
+ * 0 — a split that merely breaks even on the table still wins after the
+ * re-parse. More candidate points find splits the quarter/eighth grids miss.)
  */
 function splitBlocks(tokens: Token[]): Token[][] {
   const blocks: Token[][] = [];
   function rec(start: number, end: number, depth: number): void {
     const seg = tokens.slice(start, end);
-    if (end - start < 2048 || depth >= 4) {
+    if (end - start < 512 || depth >= 6) {
       blocks.push(seg);
       return;
     }
     const single = Math.min(blockBits(seg, 'dynamic'), blockBits(seg, 'fixed'));
     let bestSave = 0;
     let bestMid = -1;
-    for (const frac of [0.25, 0.5, 0.75]) {
-      const mid = start + Math.floor((end - start) * frac);
-      if (mid - start < 512 || end - mid < 512) continue;
+    for (let k = 1; k <= 15; k++) {
+      const mid = start + Math.floor((end - start) * k / 16);
+      if (mid - start < 128 || end - mid < 128) continue;
       const left = tokens.slice(start, mid);
       const right = tokens.slice(mid, end);
       const two = Math.min(blockBits(left, 'dynamic'), blockBits(left, 'fixed'))
@@ -766,7 +774,7 @@ function splitBlocks(tokens: Token[]): Token[][] {
         bestMid = mid;
       }
     }
-    if (bestMid > 0 && bestSave > 128) {
+    if (bestMid > 0 && bestSave > 0) {
       rec(start, bestMid, depth + 1);
       rec(bestMid, end, depth + 1);
     } else {
@@ -825,9 +833,46 @@ export function deflateRaw(data: Uint8Array, opts: DeflateOptions = {}): Uint8Ar
     tokens = next;
   }
   const blocks = split ? splitBlocks(bestTokens) : [bestTokens];
+  // v3: re-parse every block with that block's own Huffman table. The global
+  // parse optimises under one table, but each block is emitted with its own
+  // table, so re-parsing per block (the reference optimal parser's main
+  // advantage over a single global parse) recovers a large part of the gap.
+  // Total work is one extra DP pass over the data, partitioned by block.
+  const finalBlocks: Token[][] = [];
+  let bytePos = 0;
+  for (const blk of blocks) {
+    let blkBytes = 0;
+    for (const t of blk) blkBytes += t.lit >= 0 ? 1 : t.len;
+    const lo = bytePos;
+    const hi = bytePos + blkBytes;
+    bytePos = hi;
+    const origBits = Math.min(blockBits(blk, 'dynamic'), blockBits(blk, 'fixed'));
+    let bestBlk = blk;
+    let bestBlkBits = origBits;
+    if (blk.length >= 64 && hi > lo) {
+      let cur = blk;
+      let curBits = origBits;
+      for (let round = 0; round < 2; round++) {
+        const { litFreq, distFreq } = frequencies(cur);
+        const litLen = huffmanLengthsLimited(litFreq, 15);
+        const distLen = huffmanLengthsLimited(distFreq, 15);
+        const re = optimalParseFromMatches(data, lens, dists, litLen, distLen, maxLenScan, lo, hi);
+        const reBits = Math.min(blockBits(re, 'dynamic'), blockBits(re, 'fixed'));
+        if (reBits < curBits) {
+          cur = re;
+          curBits = reBits;
+        } else break;
+      }
+      if (curBits < bestBlkBits) {
+        bestBlk = cur;
+        bestBlkBits = curBits;
+      }
+    }
+    finalBlocks.push(bestBlk);
+  }
   // Generous capacity: fixed Huffman on incompressible data is ~9/8 of input.
   const w = new BitWriter(data.length + Math.floor(data.length / 8) + 4096);
-  for (let b = 0; b < blocks.length; b++) emitBlock(w, blocks[b], b === blocks.length - 1);
+  for (let b = 0; b < finalBlocks.length; b++) emitBlock(w, finalBlocks[b], b === finalBlocks.length - 1);
   return w.finish();
 }
 
@@ -857,7 +902,19 @@ export function zlibWrap(raw: Uint8Array, data: Uint8Array): Uint8Array {
   return out;
 }
 
-// ---- test-only debug helper (not used by main.ts) ----
+// ---- test-only debug helpers (not used by main.ts) ----
+/** Run the optimal parse with externally supplied Huffman lengths (diagnostic:
+ *  lets a caller test whether the cost model, rather than the match cache or
+ *  the DP, is what limits the parse). Returns the token sequence. */
+export function parseWithLengths(
+  data: Uint8Array, litLen: Uint8Array, distLen: Uint8Array,
+  opts: { maxChain?: number; niceLength?: number; maxLenScan?: number } = {},
+): Token[] {
+  const m = new Matcher(data);
+  const { lens, dists } = computeMatches(m, opts.maxChain ?? 256, opts.niceLength ?? 64);
+  return optimalParseFromMatches(data, lens, dists, litLen, distLen, opts.maxLenScan ?? 64);
+}
+
 export function debugParse(data: Uint8Array): {
   tokens: Token[];
   litFreq: Uint32Array;
